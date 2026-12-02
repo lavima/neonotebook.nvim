@@ -1,84 +1,248 @@
+local json = require('neonotebook.json')
+local convert = require('neonotebook.convert')
+
 local M = {}
 
-local language_extensions = {
-  python = ".py"
-}
+local ns = vim.api.nvim_create_namespace('neonotebook')
 
-local outputs_extension = '.out'
+-- Per-buffer state: { nb = <decoded notebook>, marks = { [extmark_id] = cell } }
+-- A nil entry means the buffer is not a notebook we manage.
+local state = {}
 
-local remove_undo = function()
-  -- In order to make :undo a no-op, we need to do this dance with 'undolevels'.  
-	-- Discarding the undo history requires performing a change after setting 'undolevels' to -1 and,
-  -- luckily, we have one we need to do delete the extra line at the beginning
-  local levels = vim.o.undolevels
-  vim.o.undolevels = -1
-  vim.api.nvim_command "silent delete"
-  vim.o.undolevels = levels
+local function notify(msg, level)
+  vim.notify('neonotebook: ' .. msg, level or vim.log.levels.INFO)
 end
 
-local convert_notebook = function(filepath)
-	-- Load the entire notebook
-	local json = vim.json.decode(io.open(filepath):read('a'))
+local function new_notebook()
+  return {
+    cells = {},
+    metadata = {
+      kernelspec = { display_name = 'Python 3', language = 'python', name = 'python3' },
+      language_info = { name = 'python' },
+    },
+    nbformat = 4,
+    nbformat_minor = 5,
+  }
+end
 
-  local metadata = json["metadata"]
+local function notebook_language(nb)
+  local metadata = nb.metadata or {}
+  local language = (metadata.kernelspec and metadata.kernelspec.language)
+    or (metadata.language_info and metadata.language_info.name)
+  return type(language) == 'string' and language:lower() or 'python'
+end
 
-  local language = metadata.kernelspec.language
-  local extension = language_extensions[language]
+local function random_id(taken)
+  local id
+  repeat
+    id = string.format('%08x', math.random(0, 0xffffffff))
+  until not taken[id]
+  taken[id] = true
+  return id
+end
 
-  local script_filepath = filepath .. extension
-  local outputs_filepath = filepath .. outputs_extension
+-- Place one extmark per cell on its marker line. Extmarks follow the text as it
+-- is edited, which lets us map cells back to their original metadata/outputs.
+local function place_marks(buf, nb, rows)
+  vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+  local marks = {}
+  for i, cell in ipairs(nb.cells) do
+    if rows[i] then
+      local id = vim.api.nvim_buf_set_extmark(buf, ns, rows[i], 0, { invalidate = true })
+      marks[id] = cell
+    end
+  end
+  state[buf] = { nb = nb, marks = marks }
+end
 
-  require('neonotebook.convert').convert_notebook(json, script_filepath, outputs_filepath)
+-- Find the original cell whose extmark sits on the given marker row.
+local function cell_at_row(buf, row, used)
+  local marks = state[buf] and state[buf].marks or {}
+  local extmarks = vim.api.nvim_buf_get_extmarks(buf, ns, { row, 0 }, { row, -1 }, { details = true })
+  for _, extmark in ipairs(extmarks) do
+    local cell = marks[extmark[1]]
+    if cell and not extmark[4].invalid and not used[cell] then
+      return cell
+    end
+  end
+end
 
-  if vim.fn.filereadable(script_filepath) then
-   local script_content = vim.fn.readfile(script_filepath)
-
-    -- Replace the buffer content with the script content
-    vim.api.nvim_buf_set_lines(0, 0, -1, false, script_content)
+-- Shape a cell to match its (possibly changed) type.
+local function set_cell_type(cell, cell_type)
+  cell.cell_type = cell_type
+  if cell_type == 'code' then
+    cell.attachments = nil
+    if cell.outputs == nil then
+      cell.outputs = {}
+    end
+    if cell.execution_count == nil then
+      cell.execution_count = vim.NIL
+    end
   else
-    error "Couldn't find script file."
-    return
+    cell.outputs = nil
+    cell.execution_count = nil
+  end
+end
+
+-- Build the notebook to save from the buffer contents. Cells whose type and
+-- source are unchanged are kept exactly as they were.
+local function buffer_to_notebook(buf)
+  local s = state[buf]
+  local nb = vim.tbl_extend('force', {}, s and s.nb or new_notebook())
+  local original = s and s.nb.cells or {}
+  local parsed = convert.lines_to_cells(vim.api.nvim_buf_get_lines(buf, 0, -1, false))
+
+  local used = {}
+  local matches = {}
+  for i, p in ipairs(parsed) do
+    if p.row then
+      matches[i] = cell_at_row(buf, p.row, used)
+      if matches[i] then
+        used[matches[i]] = true
+      end
+    end
+  end
+  -- Cells without an extmark (e.g. a cell cut and pasted elsewhere) are matched
+  -- to an unused original cell with identical content, to keep their outputs.
+  for i, p in ipairs(parsed) do
+    if not matches[i] then
+      for _, cell in ipairs(original) do
+        if not used[cell] and cell.cell_type == p.cell_type and convert.source_text(cell) == p.text then
+          matches[i], used[cell] = cell, true
+          break
+        end
+      end
+    end
   end
 
-  vim.api.nvim_create_autocmd({ "BufWriteCmd", "FileWriteCmd" }, {
-    pattern = "<buffer>",
-    group = "neonotebook",
-    callback = function(ev)
-      convert_script(ev.match, output_extension)
-    end,
-  })
+  local taken = {}
+  for _, cell in ipairs(original) do
+    if type(cell.id) == 'string' then
+      taken[cell.id] = true
+    end
+  end
+  local use_ids = (nb.nbformat or 4) > 4 or (nb.nbformat_minor or 0) >= 5
 
-  --vim.api.nvim_command("setlocal fenc=utf-8 ft=" .. language)
-  vim.opt_local.fenc='utf-8'
-  vim.opt_local.ft=language
-
-
-  remove_undo()
-
-  -- This doesn't appear to be needed. Keep as comment for now
-  --vim.api.nvim_create_autocmd("BufEnter", {
-  --  pattern = "<buffer>",
-  --  group = "neonotebook",
-  --  once = true,
-  --  command = "redraw",
-  --})
+  local cells = {}
+  for i, p in ipairs(parsed) do
+    local orig = matches[i]
+    local cell
+    if orig and orig.cell_type == p.cell_type and convert.source_text(orig) == p.text then
+      cell = orig
+    else
+      -- Shallow copy: only top-level fields are replaced, never mutated.
+      cell = orig and vim.tbl_extend('force', {}, orig) or { metadata = vim.empty_dict() }
+      if use_ids and cell.id == nil then
+        cell.id = random_id(taken)
+      end
+      cell.source = convert.source_list(p.text)
+      set_cell_type(cell, p.cell_type)
+    end
+    cells[i] = cell
+  end
+  nb.cells = cells
+  return nb
 end
 
+local function write_file(path, content)
+  local file, err = io.open(path, 'wb')
+  if not file then
+    error(err)
+  end
+  file:write(content)
+  file:close()
+end
 
-M.setup = function(config)
-  vim.validate(config,'table')
+local function read_notebook(buf, path)
+  local nb
+  local file = io.open(path, 'rb')
+  if file then
+    local text = file:read('*a')
+    file:close()
+    local ok, decoded = pcall(json.decode, text)
+    if not ok or type(decoded) ~= 'table' or type(decoded.cells) ~= 'table' then
+      -- Not a notebook we understand: show the raw text and save it untouched.
+      notify('could not parse ' .. path .. ' as a notebook, opening as JSON', vim.log.levels.WARN)
+      vim.api.nvim_buf_set_lines(buf, 0, -1, false, vim.split(text, '\n', { plain = true }))
+      state[buf] = { raw = true }
+      vim.bo[buf].filetype = 'json'
+      return
+    end
+    nb = decoded
+  else
+    nb = new_notebook()
+  end
 
-	vim.filetype.add({ extension = { out = 'output' }, pattern = { ['*.ipynb.out'] = { 'output', { priority=100 } } } })
+  local lines, rows = convert.cells_to_lines(nb.cells)
 
-  vim.api.nvim_create_augroup("neonotebook", { clear = true })
-  vim.api.nvim_create_autocmd("BufReadCmd", {
-    pattern = { "*.ipynb" },
-    group = "neonotebook",
+  -- Load the content without leaving it on the undo stack.
+  local undolevels = vim.bo[buf].undolevels
+  vim.bo[buf].undolevels = -1
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  vim.bo[buf].undolevels = undolevels
+
+  place_marks(buf, nb, rows)
+  vim.bo[buf].modified = false
+  vim.bo[buf].filetype = notebook_language(nb)
+end
+
+local function write_notebook(buf, path)
+  local s = state[buf]
+  local own_file = vim.fn.fnamemodify(path, ':p') == vim.fn.fnamemodify(vim.api.nvim_buf_get_name(buf), ':p')
+  if s and s.raw then
+    local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+    write_file(path, table.concat(lines, '\n') .. (vim.bo[buf].eol and '\n' or ''))
+  else
+    local nb = buffer_to_notebook(buf)
+    write_file(path, json.encode(nb) .. '\n')
+    if own_file then
+      -- The saved notebook is the new baseline: re-anchor the marks to its cells.
+      local parsed = convert.lines_to_cells(vim.api.nvim_buf_get_lines(buf, 0, -1, false))
+      local rows = {}
+      for i, p in ipairs(parsed) do
+        rows[i] = p.row
+      end
+      place_marks(buf, nb, rows)
+    end
+  end
+  if own_file then
+    vim.bo[buf].modified = false
+  end
+  notify(string.format('"%s" written', vim.fn.fnamemodify(path, ':~:.')))
+end
+
+M.setup = function(opts)
+  opts = opts or {}
+  math.randomseed(vim.uv.hrtime())
+
+  local group = vim.api.nvim_create_augroup('neonotebook', { clear = true })
+
+  vim.api.nvim_create_autocmd('BufReadCmd', {
+    pattern = '*.ipynb',
+    group = group,
     callback = function(ev)
-      convert_notebook(ev.match)
+      read_notebook(ev.buf, ev.match)
     end,
   })
 
+  vim.api.nvim_create_autocmd('BufWriteCmd', {
+    pattern = '*.ipynb',
+    group = group,
+    callback = function(ev)
+      local ok, err = pcall(write_notebook, ev.buf, ev.match)
+      if not ok then
+        notify('failed to write ' .. ev.match .. ': ' .. tostring(err), vim.log.levels.ERROR)
+      end
+    end,
+  })
+
+  vim.api.nvim_create_autocmd('BufWipeout', {
+    pattern = '*',
+    group = group,
+    callback = function(ev)
+      state[ev.buf] = nil
+    end,
+  })
 end
 
 return M

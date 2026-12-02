@@ -1,72 +1,143 @@
-convert = {}
+-- Conversion between notebook cells and buffer lines.
+--
+-- The buffer uses the jupytext "percent" format:
+--
+--   # %%
+--   print("a code cell")
+--
+--   # %% [markdown]
+--   # A *markdown* cell, commented out so the buffer stays valid code
+--
+-- Exactly one blank line separates cells. Rendering and parsing are inverses of
+-- each other, so an unmodified buffer parses back into the original sources.
 
---local convert_script = require('neonotebook.utils').get_lua_dir() .. '../../python/convert.py'
+local M = {}
 
---local shellescape = vim.fn.shellescape
+M.marker = '# %%'
+M.comment = '#'
 
---local execute = function(command)
---  local output = vim.fn.system(command)
---  if vim.v.shell_error ~= 0 then
---    vim.api.nvim_err_writeln(command .. ": " .. output .. ": " .. vim.v.shell_error)
---    return
---  end
---end
-
-local percent_start = '# %%'
-local comment_start = '#'
-
-convert.convert_notebook = function(nb, script_filepath, outputs_filepath)
-	local script_content = {''}
-	local output_content = {''}
-
-	local cells = nb['cells']
-
-	for i,cell in ipairs(cells) do
-		local cell_type = cell['cell_type']
-		local cell_source = cell['source']
-
-		if cell_type == 'code' then
-			local execution_count = cell['execution_count']
-			local header = percent_start .. ' execution_count=' .. execution_count
-			script_content[#script_content+1] = header 
-
-			local cell_outputs = cell['outputs']
-			if #cell_outputs > 0 then 
-				output_content[#output_content+1] = header
-
-				for j,cell_output in ipairs(cell_outputs) do
-					local output_type = cell_output['output_type']
-					if output_type == 'stream' then
-						output_content[#output_content+1] = table.concat(cell_output['text'])
-					elseif output_type == 'display_data' then
-						local image = require('image').from_data(cell_output['data']['image/png'])
-						output_content[#output_content+1] = '!image=' .. image.path .. '\n'
-					end
-				end
-			end
-
-			script_content[#script_content+1] = table.concat(cell_source)
-
-		else
-			script_content[#script_content+1] = percent_start .. ' [' .. cell_type ..']'
-
-			table.insert(cell_source, 1, comment_start .. ' ')
-			script_content[#script_content+1] = table.concat(cell_source):gsub('\n', '\n' .. comment_start .. ' ')
-		end
-	end
-
-	local script_file = io.open(script_filepath,'w+')
-	script_file:write(table.concat(script_content, '\n'))
-	io.close(script_file)
-	local outputs_file = io.open(outputs_filepath,'w+')
-	outputs_file:write(table.concat(output_content, '\n'))
-	io.close(outputs_file)
+local function split_lines(text)
+  if text == '' then
+    return {}
+  end
+  return vim.split(text, '\n', { plain = true })
 end
 
-convert.convert_script = function(filepath, outputs_filepath, ipynb_filepath)
-  --local command = 'python3 ' .. shellescape(convert_script) .. ' ' .. shellescape(filepath) .. 
-  --  ' --cell_outputs ' .. outputs_filepath .. ' --output ' .. shellescape(script_filepath)
-  --execute(command)
+-- Cell source on disk is either a string or a list of strings.
+M.source_text = function(cell)
+  local source = cell.source
+  if type(source) == 'table' then
+    return table.concat(source)
+  end
+  return source or ''
 end
 
-return convert
+-- nbformat convention: a list of lines, each but the last ending in "\n".
+M.source_list = function(text)
+  local list = {}
+  for i, line in ipairs(split_lines(text)) do
+    list[i] = line
+  end
+  for i = 1, #list - 1 do
+    list[i] = list[i] .. '\n'
+  end
+  -- A trailing newline in the text leaves an empty last element; drop it.
+  if list[#list] == '' then
+    list[#list] = nil
+  end
+  return list
+end
+
+local function marker_line(cell_type)
+  if cell_type == 'code' then
+    return M.marker
+  end
+  return M.marker .. ' [' .. cell_type .. ']'
+end
+
+-- Returns the buffer lines and, for each cell, the 0-based row of its marker.
+M.cells_to_lines = function(cells)
+  local lines, rows = {}, {}
+  for i, cell in ipairs(cells) do
+    if i > 1 then
+      lines[#lines + 1] = ''
+    end
+    rows[i] = #lines
+    lines[#lines + 1] = marker_line(cell.cell_type)
+    for _, line in ipairs(split_lines(M.source_text(cell))) do
+      if cell.cell_type ~= 'code' then
+        line = line == '' and M.comment or (M.comment .. ' ' .. line)
+      end
+      lines[#lines + 1] = line
+    end
+  end
+  return lines, rows
+end
+
+-- Returns the cell type if the line is a cell marker, otherwise nil.
+local function parse_marker(line)
+  if line:sub(1, #M.marker) ~= M.marker then
+    return nil
+  end
+  local rest = line:sub(#M.marker + 1)
+  if rest ~= '' and not rest:match('^%s') then
+    return nil
+  end
+  local kind = rest:match('%[(%w+)%]')
+  if kind == 'markdown' or kind == 'md' then
+    return 'markdown'
+  elseif kind == 'raw' then
+    return 'raw'
+  end
+  return 'code'
+end
+
+local function uncomment(line)
+  if line == M.comment then
+    return ''
+  elseif line:sub(1, #M.comment + 1) == M.comment .. ' ' then
+    return line:sub(#M.comment + 2)
+  end
+  return line
+end
+
+-- Parses buffer lines into { cell_type, text, row } entries, where row is the
+-- 0-based row of the cell's marker (nil for text above the first marker).
+M.lines_to_cells = function(lines)
+  local cells = {}
+  local current = { cell_type = 'code', lines = {} }
+
+  local function finish(is_last)
+    local body = current.lines
+    -- Drop the blank separator line in front of the next marker.
+    if not is_last and body[#body] == '' then
+      body[#body] = nil
+    end
+    if current.row == nil and vim.trim(table.concat(body, '\n')) == '' then
+      return -- Nothing but whitespace above the first marker.
+    end
+    if current.cell_type ~= 'code' then
+      body = vim.tbl_map(uncomment, body)
+    end
+    cells[#cells + 1] = {
+      cell_type = current.cell_type,
+      text = table.concat(body, '\n'),
+      row = current.row,
+    }
+  end
+
+  for row, line in ipairs(lines) do
+    local cell_type = parse_marker(line)
+    if cell_type then
+      finish(false)
+      current = { cell_type = cell_type, lines = {}, row = row - 1 }
+    else
+      table.insert(current.lines, line)
+    end
+  end
+  finish(true)
+
+  return cells
+end
+
+return M
