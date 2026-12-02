@@ -101,8 +101,9 @@ local function uncomment(line)
   return line
 end
 
--- Parses buffer lines into { cell_type, text, row } entries, where row is the
--- 0-based row of the cell's marker (nil for text above the first marker).
+-- Parses buffer lines into { cell_type, text, row, last_row } entries, where
+-- row is the 0-based row of the cell's marker (nil for text above the first
+-- marker) and last_row the 0-based row of its last line.
 M.lines_to_cells = function(lines)
   local cells = {}
   local current = { cell_type = 'code', lines = {} }
@@ -123,6 +124,7 @@ M.lines_to_cells = function(lines)
       cell_type = current.cell_type,
       text = table.concat(body, '\n'),
       row = current.row,
+      last_row = current.row and current.row + #body,
     }
   end
 

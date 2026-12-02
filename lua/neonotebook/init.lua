@@ -1,5 +1,6 @@
 local json = require('neonotebook.json')
 local convert = require('neonotebook.convert')
+local outputs = require('neonotebook.outputs')
 
 local M = {}
 
@@ -84,14 +85,11 @@ local function set_cell_type(cell, cell_type)
   end
 end
 
--- Build the notebook to save from the buffer contents. Cells whose type and
--- source are unchanged are kept exactly as they were.
-local function buffer_to_notebook(buf)
+-- Match parsed buffer cells to the original notebook cells. Returns a table
+-- mapping parsed cell index -> original cell (or nothing for new cells).
+local function match_cells(buf, parsed)
   local s = state[buf]
-  local nb = vim.tbl_extend('force', {}, s and s.nb or new_notebook())
-  local original = s and s.nb.cells or {}
-  local parsed = convert.lines_to_cells(vim.api.nvim_buf_get_lines(buf, 0, -1, false))
-
+  local original = s and s.nb and s.nb.cells or {}
   local used = {}
   local matches = {}
   for i, p in ipairs(parsed) do
@@ -114,6 +112,17 @@ local function buffer_to_notebook(buf)
       end
     end
   end
+  return matches
+end
+
+-- Build the notebook to save from the buffer contents. Cells whose type and
+-- source are unchanged are kept exactly as they were.
+local function buffer_to_notebook(buf)
+  local s = state[buf]
+  local nb = vim.tbl_extend('force', {}, s and s.nb or new_notebook())
+  local original = s and s.nb.cells or {}
+  local parsed = convert.lines_to_cells(vim.api.nvim_buf_get_lines(buf, 0, -1, false))
+  local matches = match_cells(buf, parsed)
 
   local taken = {}
   for _, cell in ipairs(original) do
@@ -144,6 +153,50 @@ local function buffer_to_notebook(buf)
   return nb
 end
 
+-- Show the outputs of the original code cells below their (current) text.
+local function render_outputs(buf, force)
+  local s = state[buf]
+  if not s or s.raw then
+    return
+  end
+  local parsed = convert.lines_to_cells(vim.api.nvim_buf_get_lines(buf, 0, -1, false))
+  local matches = match_cells(buf, parsed)
+  local entries = {}
+  for i, p in ipairs(parsed) do
+    local cell = matches[i]
+    if cell and p.cell_type == 'code' and cell.cell_type == 'code'
+      and type(cell.outputs) == 'table' and #cell.outputs > 0 then
+      entries[#entries + 1] = { cell = cell, last_row = p.last_row }
+    end
+  end
+  outputs.render(buf, entries, force)
+end
+
+local function attach_outputs(buf)
+  local group = vim.api.nvim_create_augroup('neonotebook_buffer', { clear = false })
+  vim.api.nvim_clear_autocmds({ group = group, buffer = buf })
+  vim.api.nvim_create_autocmd({ 'TextChanged', 'TextChangedI' }, {
+    group = group,
+    buffer = buf,
+    callback = function()
+      outputs.schedule(buf, function()
+        render_outputs(buf)
+      end)
+    end,
+  })
+  vim.api.nvim_create_autocmd('BufWinEnter', {
+    group = group,
+    buffer = buf,
+    callback = function()
+      -- Images belong to a window: redraw them for the new one.
+      vim.schedule(function()
+        render_outputs(buf, true)
+      end)
+    end,
+  })
+  render_outputs(buf, true)
+end
+
 local function write_file(path, content)
   local file, err = io.open(path, 'wb')
   if not file then
@@ -164,6 +217,7 @@ local function read_notebook(buf, path)
       -- Not a notebook we understand: show the raw text and save it untouched.
       notify('could not parse ' .. path .. ' as a notebook, opening as JSON', vim.log.levels.WARN)
       vim.api.nvim_buf_set_lines(buf, 0, -1, false, vim.split(text, '\n', { plain = true }))
+      outputs.detach(buf)
       state[buf] = { raw = true }
       vim.bo[buf].filetype = 'json'
       return
@@ -184,6 +238,7 @@ local function read_notebook(buf, path)
   place_marks(buf, nb, rows)
   vim.bo[buf].modified = false
   vim.bo[buf].filetype = notebook_language(nb)
+  attach_outputs(buf)
 end
 
 local function write_notebook(buf, path)
@@ -203,6 +258,7 @@ local function write_notebook(buf, path)
         rows[i] = p.row
       end
       place_marks(buf, nb, rows)
+      render_outputs(buf)
     end
   end
   if own_file then
@@ -213,6 +269,7 @@ end
 
 M.setup = function(opts)
   opts = opts or {}
+  outputs.setup(opts.outputs)
   math.randomseed(vim.uv.hrtime())
 
   local group = vim.api.nvim_create_augroup('neonotebook', { clear = true })
@@ -240,9 +297,19 @@ M.setup = function(opts)
     pattern = '*',
     group = group,
     callback = function(ev)
+      if state[ev.buf] then
+        outputs.detach(ev.buf)
+      end
       state[ev.buf] = nil
     end,
   })
+
+  vim.api.nvim_create_user_command('NeonotebookToggleOutputs', function()
+    outputs.config.enabled = not outputs.config.enabled
+    for buf in pairs(state) do
+      render_outputs(buf, true)
+    end
+  end, { desc = 'Show or hide notebook cell outputs' })
 end
 
 return M
