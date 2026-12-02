@@ -1,14 +1,28 @@
 local json = require('neonotebook.json')
 local convert = require('neonotebook.convert')
 local outputs = require('neonotebook.outputs')
+local cells = require('neonotebook.cells')
+local kernel = require('neonotebook.kernel')
 
 local M = {}
 
 local ns = vim.api.nvim_create_namespace('neonotebook')
+local status_ns = vim.api.nvim_create_namespace('neonotebook_status')
 
 -- Per-buffer state: { nb = <decoded notebook>, marks = { [extmark_id] = cell } }
 -- A nil entry means the buffer is not a notebook we manage.
 local state = {}
+
+-- When a save replaces a cell object by an updated copy, outputs of a run that
+-- is still going must go to the copy: successor[old] = new.
+local successor = setmetatable({}, { __mode = 'k' })
+
+local function live(cell)
+  while successor[cell] do
+    cell = successor[cell]
+  end
+  return cell
+end
 
 local function notify(msg, level)
   vim.notify('neonotebook: ' .. msg, level or vim.log.levels.INFO)
@@ -31,6 +45,28 @@ local function notebook_language(nb)
   local language = (metadata.kernelspec and metadata.kernelspec.language)
     or (metadata.language_info and metadata.language_info.name)
   return type(language) == 'string' and language:lower() or 'python'
+end
+
+local function uses_ids(nb)
+  return (nb.nbformat or 4) > 4 or (nb.nbformat_minor or 0) >= 5
+end
+
+-- Ids of all cells known for the buffer.
+local function taken_ids(buf)
+  local s = state[buf]
+  local taken = {}
+  local function add(cell)
+    if type(cell.id) == 'string' then
+      taken[cell.id] = true
+    end
+  end
+  for _, cell in ipairs(s and s.nb and s.nb.cells or {}) do
+    add(cell)
+  end
+  for _, cell in pairs(s and s.marks or {}) do
+    add(cell)
+  end
+  return taken
 end
 
 local function random_id(taken)
@@ -116,7 +152,8 @@ local function match_cells(buf, parsed)
 end
 
 -- Build the notebook to save from the buffer contents. Cells whose type and
--- source are unchanged are kept exactly as they were.
+-- source are unchanged are kept exactly as they were. Also returns the list of
+-- { original, copy } pairs for the cells that were changed.
 local function buffer_to_notebook(buf)
   local s = state[buf]
   local nb = vim.tbl_extend('force', {}, s and s.nb or new_notebook())
@@ -124,15 +161,11 @@ local function buffer_to_notebook(buf)
   local parsed = convert.lines_to_cells(vim.api.nvim_buf_get_lines(buf, 0, -1, false))
   local matches = match_cells(buf, parsed)
 
-  local taken = {}
-  for _, cell in ipairs(original) do
-    if type(cell.id) == 'string' then
-      taken[cell.id] = true
-    end
-  end
-  local use_ids = (nb.nbformat or 4) > 4 or (nb.nbformat_minor or 0) >= 5
+  local taken = taken_ids(buf)
+  local use_ids = uses_ids(nb)
 
   local cells = {}
+  local copies = {}
   for i, p in ipairs(parsed) do
     local orig = matches[i]
     local cell
@@ -141,6 +174,9 @@ local function buffer_to_notebook(buf)
     else
       -- Shallow copy: only top-level fields are replaced, never mutated.
       cell = orig and vim.tbl_extend('force', {}, orig) or { metadata = vim.empty_dict() }
+      if orig then
+        copies[#copies + 1] = { orig, cell }
+      end
       if use_ids and cell.id == nil then
         cell.id = random_id(taken)
       end
@@ -150,7 +186,7 @@ local function buffer_to_notebook(buf)
     cells[i] = cell
   end
   nb.cells = cells
-  return nb
+  return nb, copies
 end
 
 -- Show the outputs of the original code cells below their (current) text.
@@ -239,6 +275,8 @@ local function read_notebook(buf, path)
   vim.bo[buf].modified = false
   vim.bo[buf].filetype = notebook_language(nb)
   attach_outputs(buf)
+  -- Lets users set buffer-local keymaps for notebooks.
+  vim.api.nvim_exec_autocmds('User', { pattern = 'NeonotebookAttach', data = { buf = buf } })
 end
 
 local function write_notebook(buf, path)
@@ -248,9 +286,12 @@ local function write_notebook(buf, path)
     local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
     write_file(path, table.concat(lines, '\n') .. (vim.bo[buf].eol and '\n' or ''))
   else
-    local nb = buffer_to_notebook(buf)
+    local nb, copies = buffer_to_notebook(buf)
     write_file(path, json.encode(nb) .. '\n')
     if own_file then
+      for _, pair in ipairs(copies) do
+        successor[pair[1]] = pair[2]
+      end
       -- The saved notebook is the new baseline: re-anchor the marks to its cells.
       local parsed = convert.lines_to_cells(vim.api.nvim_buf_get_lines(buf, 0, -1, false))
       local rows = {}
@@ -267,9 +308,292 @@ local function write_notebook(buf, path)
   notify(string.format('"%s" written', vim.fn.fnamemodify(path, ':~:.')))
 end
 
+-- Running cells ---------------------------------------------------------------
+
+local function notebook_buffer()
+  local buf = vim.api.nvim_get_current_buf()
+  local s = state[buf]
+  if not s or s.raw then
+    notify('not a notebook buffer', vim.log.levels.WARN)
+    return nil
+  end
+  return buf, s
+end
+
+-- Redraw outputs at most every 50 ms while a cell produces output.
+local function request_render(buf)
+  local s = state[buf]
+  if not s or s.render_pending then
+    return
+  end
+  s.render_pending = true
+  vim.defer_fn(function()
+    if state[buf] == s then
+      s.render_pending = false
+      render_outputs(buf)
+    end
+  end, 50)
+end
+
+local function joined(value)
+  return type(value) == 'table' and table.concat(value) or (value or '')
+end
+
+-- Consecutive stream outputs of the same name are merged, as Jupyter does;
+-- text overwritten by a carriage return (progress bars) is dropped.
+local function append_output(list, output)
+  local last = list[#list]
+  if output.output_type == 'stream' and last and last.output_type == 'stream' and last.name == output.name then
+    local text = joined(last.text) .. joined(output.text)
+    if text:find('\r', 1, true) then
+      text = text:gsub('[^\n]*\r([^\r\n])', '%1')
+    end
+    local lines = {}
+    for line in text:gmatch('[^\n]*\n?') do
+      if line ~= '' then
+        lines[#lines + 1] = line
+      end
+    end
+    list[#list] = { output_type = 'stream', name = output.name, text = lines }
+  else
+    list[#list + 1] = output
+  end
+end
+
+-- The notebook cell for a parsed code cell; a cell that is new since the
+-- notebook was loaded or saved gets an object anchored to its marker now.
+local function cell_for(buf, p, match)
+  if match then
+    if match.cell_type ~= 'code' then
+      set_cell_type(match, 'code')
+    end
+    return match
+  end
+  local s = state[buf]
+  local cell = {
+    cell_type = 'code',
+    execution_count = vim.NIL,
+    metadata = vim.empty_dict(),
+    outputs = {},
+    source = convert.source_list(p.text),
+  }
+  if uses_ids(s.nb) then
+    cell.id = random_id(taken_ids(buf))
+  end
+  local id = vim.api.nvim_buf_set_extmark(buf, ns, p.row, 0, { invalidate = true })
+  s.marks[id] = cell
+  return cell
+end
+
+local function set_status(buf, mark, text)
+  local pos = vim.api.nvim_buf_get_extmark_by_id(buf, status_ns, mark, {})
+  if pos[1] then
+    pcall(vim.api.nvim_buf_set_extmark, buf, status_ns, pos[1], 0, {
+      id = mark,
+      virt_text = { { text, 'NeonotebookStatus' } },
+      virt_text_pos = 'eol',
+      invalidate = true,
+    })
+  end
+end
+
+local function queue_cell(buf, cell, p)
+  local nb = state[buf].nb
+  local mark = vim.api.nvim_buf_set_extmark(buf, status_ns, p.row, 0, {
+    virt_text = { { '[*] queued', 'NeonotebookStatus' } },
+    virt_text_pos = 'eol',
+    invalidate = true,
+  })
+  local clear_on_output = false
+  local function update(fn)
+    if not vim.api.nvim_buf_is_valid(buf) or not state[buf] then
+      return
+    end
+    fn(live(cell))
+    vim.bo[buf].modified = true
+    request_render(buf)
+  end
+  local path = vim.api.nvim_buf_get_name(buf)
+  local ok = kernel.execute(buf, p.text, {
+    kernel_name = nb.metadata and nb.metadata.kernelspec and nb.metadata.kernelspec.name or 'python3',
+    cwd = path ~= '' and vim.fn.fnamemodify(path, ':p:h') or nil,
+    on_start = function()
+      set_status(buf, mark, '[*] running')
+      update(function(c)
+        c.outputs = {}
+        c.execution_count = vim.NIL
+      end)
+    end,
+    on_output = function(output)
+      update(function(c)
+        local list = clear_on_output and {} or vim.list_extend({}, c.outputs or {})
+        clear_on_output = false
+        append_output(list, output)
+        c.outputs = list
+      end)
+    end,
+    on_clear = function(wait)
+      if wait then
+        clear_on_output = true
+      else
+        update(function(c)
+          c.outputs = {}
+        end)
+      end
+    end,
+    on_done = function(_, count)
+      if vim.api.nvim_buf_is_valid(buf) then
+        pcall(vim.api.nvim_buf_del_extmark, buf, status_ns, mark)
+      end
+      if count then
+        update(function(c)
+          c.execution_count = count
+        end)
+      end
+    end,
+  })
+  if not ok then
+    pcall(vim.api.nvim_buf_del_extmark, buf, status_ns, mark)
+  end
+  return ok
+end
+
+-- which: 'cell' (the current cell), 'above' (all cells before the current
+-- one), 'below' (the current cell and all after it) or 'all'.
+local function run(which)
+  local buf = notebook_buffer()
+  if not buf then
+    return
+  end
+  local parsed = cells.ensure_leading_marker(cells.parse(buf))
+  local current = cells.index_at(parsed, vim.api.nvim_win_get_cursor(0)[1] - 1)
+  if not current then
+    return
+  end
+  local from, to = 1, #parsed
+  if which == 'cell' then
+    from, to = current, current
+  elseif which == 'above' then
+    to = current - 1
+  elseif which == 'below' then
+    from = current
+  end
+  local matches = match_cells(buf, parsed)
+  for i = from, to do
+    local p = parsed[i]
+    if p.cell_type == 'code' and vim.trim(p.text) ~= '' then
+      if not queue_cell(buf, cell_for(buf, p, matches[i]), p) then
+        return
+      end
+    end
+  end
+end
+
+M.run_cell = function()
+  run('cell')
+end
+M.run_above = function()
+  run('above')
+end
+M.run_cell_and_below = function()
+  run('below')
+end
+M.run_all = function()
+  run('all')
+end
+
+M.interrupt_kernel = function()
+  local buf = notebook_buffer()
+  if buf and not kernel.interrupt(buf) then
+    notify('no kernel running')
+  end
+end
+
+M.restart_kernel = function()
+  local buf = notebook_buffer()
+  if buf and not kernel.restart(buf) then
+    notify('no kernel running')
+  end
+end
+
+M.stop_kernel = function()
+  local buf = notebook_buffer()
+  if buf and kernel.stop(buf) then
+    notify('kernel stopped')
+  end
+end
+
+local function clear_outputs(all)
+  local buf = notebook_buffer()
+  if not buf then
+    return
+  end
+  local parsed = cells.parse(buf)
+  local current = cells.index_at(parsed, vim.api.nvim_win_get_cursor(0)[1] - 1)
+  local matches = match_cells(buf, parsed)
+  for i, p in ipairs(parsed) do
+    local cell = matches[i]
+    if (all or i == current) and cell and cell.cell_type == 'code' then
+      if #(cell.outputs or {}) > 0 or cell.execution_count ~= vim.NIL then
+        cell.outputs = {}
+        cell.execution_count = vim.NIL
+        vim.bo[buf].modified = true
+      end
+    end
+  end
+  render_outputs(buf)
+end
+
+M.clear_output = function()
+  clear_outputs(false)
+end
+M.clear_all_outputs = function()
+  clear_outputs(true)
+end
+
+-- Editing cells -----------------------------------------------------------------
+
+M.add_cell_above = function(cell_type)
+  cells.add(cell_type or 'code', 'above')
+end
+M.add_cell_below = function(cell_type)
+  cells.add(cell_type or 'code', 'below')
+end
+M.delete_cell = cells.delete
+M.move_cell_up = function()
+  cells.move('up')
+end
+M.move_cell_down = function()
+  cells.move('down')
+end
+
+local commands = {
+  NeonotebookAddCodeAbove = { function() M.add_cell_above('code') end, 'Add a code cell above the current cell' },
+  NeonotebookAddCodeBelow = { function() M.add_cell_below('code') end, 'Add a code cell below the current cell' },
+  NeonotebookAddMarkdownAbove = { function() M.add_cell_above('markdown') end, 'Add a markdown cell above the current cell' },
+  NeonotebookAddMarkdownBelow = { function() M.add_cell_below('markdown') end, 'Add a markdown cell below the current cell' },
+  NeonotebookDeleteCell = { M.delete_cell, 'Delete the current cell' },
+  NeonotebookMoveCellUp = { M.move_cell_up, 'Move the current cell up' },
+  NeonotebookMoveCellDown = { M.move_cell_down, 'Move the current cell down' },
+  NeonotebookRunCell = { M.run_cell, 'Run the current cell' },
+  NeonotebookRunAbove = { M.run_above, 'Run all cells above the current cell' },
+  NeonotebookRunCellAndBelow = { M.run_cell_and_below, 'Run the current cell and all cells below it' },
+  NeonotebookRunAll = { M.run_all, 'Run all cells' },
+  NeonotebookInterruptKernel = { M.interrupt_kernel, 'Interrupt the kernel' },
+  NeonotebookRestartKernel = { M.restart_kernel, 'Restart the kernel' },
+  NeonotebookStopKernel = { M.stop_kernel, 'Shut the kernel down' },
+  NeonotebookClearOutput = { M.clear_output, 'Clear the output of the current cell' },
+  NeonotebookClearAllOutputs = { M.clear_all_outputs, 'Clear the outputs of all cells' },
+}
+
 M.setup = function(opts)
   opts = opts or {}
   outputs.setup(opts.outputs)
+  kernel.config = vim.tbl_extend('force', kernel.config, opts.kernel or {})
+  vim.api.nvim_set_hl(0, 'NeonotebookStatus', { link = 'DiagnosticInfo', default = true })
+  for name, command in pairs(commands) do
+    vim.api.nvim_create_user_command(name, command[1], { desc = command[2] })
+  end
   math.randomseed(vim.uv.hrtime())
 
   local group = vim.api.nvim_create_augroup('neonotebook', { clear = true })
@@ -300,7 +624,15 @@ M.setup = function(opts)
       if state[ev.buf] then
         outputs.detach(ev.buf)
       end
+      kernel.stop(ev.buf)
       state[ev.buf] = nil
+    end,
+  })
+
+  vim.api.nvim_create_autocmd('VimLeavePre', {
+    group = group,
+    callback = function()
+      kernel.stop_all(2000)
     end,
   })
 

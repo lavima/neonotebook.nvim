@@ -48,12 +48,13 @@ M.source_list = function(text)
   return list
 end
 
-local function marker_line(cell_type)
+M.marker_line = function(cell_type)
   if cell_type == 'code' then
     return M.marker
   end
   return M.marker .. ' [' .. cell_type .. ']'
 end
+local marker_line = M.marker_line
 
 -- Returns the buffer lines and, for each cell, the 0-based row of its marker.
 M.cells_to_lines = function(cells)
@@ -101,9 +102,10 @@ local function uncomment(line)
   return line
 end
 
--- Parses buffer lines into { cell_type, text, row, last_row } entries, where
--- row is the 0-based row of the cell's marker (nil for text above the first
--- marker) and last_row the 0-based row of its last line.
+-- Parses buffer lines into { cell_type, text, row, first_row, last_row }
+-- entries, where row is the 0-based row of the cell's marker (nil for text
+-- above the first marker), first_row its first row (the marker, or 0) and
+-- last_row the 0-based row of its last line (separator blank line excluded).
 M.lines_to_cells = function(lines)
   local cells = {}
   local current = { cell_type = 'code', lines = {} }
@@ -124,7 +126,8 @@ M.lines_to_cells = function(lines)
       cell_type = current.cell_type,
       text = table.concat(body, '\n'),
       row = current.row,
-      last_row = current.row and current.row + #body,
+      first_row = current.row or 0,
+      last_row = (current.row or -1) + #body,
     }
   end
 

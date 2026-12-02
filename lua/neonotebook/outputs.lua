@@ -240,7 +240,8 @@ M.render = function(buf, entries, force)
 
   local parts = { tostring(enabled), tostring(win) }
   for _, entry in ipairs(entries) do
-    parts[#parts + 1] = tostring(entry.cell) .. '@' .. entry.last_row
+    -- Outputs are replaced, never mutated, when a cell runs.
+    parts[#parts + 1] = tostring(entry.cell) .. ':' .. tostring(entry.cell.outputs) .. '@' .. entry.last_row
   end
   local signature = table.concat(parts, ',')
   if not force and signature == state.signature then
