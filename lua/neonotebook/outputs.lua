@@ -407,6 +407,53 @@ local function tick(buf)
   end
 end
 
+-- Neovim never scrolls to show virtual lines below the last line of a buffer:
+-- G, j, <C-d> and the like all stop with that line at the bottom of the window,
+-- so the outputs of the last cell (text and image padding, both virt_lines on
+-- that line) stay out of sight; only <C-e> reveals them. So whenever the end of
+-- the buffer is in view, scroll the window down like <C-e> until those lines
+-- fit, as far as the cursor (and 'scrolloff') allows.
+M.reveal_end = function(buf, win)
+  win = win or vim.fn.bufwinid(buf)
+  if win == -1 or not vim.api.nvim_win_is_valid(win) or vim.api.nvim_win_get_buf(win) ~= buf then
+    return
+  end
+  local last = vim.api.nvim_buf_line_count(buf) - 1
+  local below = 0
+  local marks = vim.api.nvim_buf_get_extmarks(buf, -1, { last, 0 }, { last, -1 }, { details = true })
+  for _, mark in ipairs(marks) do
+    local details = mark[4]
+    if details.virt_lines and not details.virt_lines_above then
+      below = below + #details.virt_lines
+    end
+  end
+  if below == 0 then
+    return
+  end
+  vim.api.nvim_win_call(win, function()
+    -- Right after a motion the window has not scrolled yet: line('w0') makes
+    -- Neovim bring topline up to date first.
+    vim.fn.line('w0')
+    local view = vim.fn.winsaveview()
+    local height = vim.api.nvim_win_get_height(win)
+    local function text_height(row)
+      return vim.api.nvim_win_text_height(win, { start_row = row - 1, end_row = last }).all
+    end
+    if text_height(view.topline) + view.topfill > height then
+      return -- The end of the buffer is not in view.
+    end
+    local scrolloff = vim.wo[win].scrolloff
+    local max_top = math.max(view.topline, view.lnum - math.min(scrolloff, math.floor((height - 1) / 2)))
+    local top = view.topline
+    while top < max_top and text_height(top) + below > height do
+      top = top + 1
+    end
+    if top ~= view.topline or view.topfill ~= 0 then
+      vim.fn.winrestview({ topline = top, topfill = 0 })
+    end
+  end)
+end
+
 -- entries: list of { cell = <notebook cell>, last_row = <0-based row>,
 -- info = <run info, see header_chunks> } for the code cells in the buffer, in
 -- buffer order.
@@ -481,6 +528,10 @@ M.render = function(buf, entries, force)
     end))
   elseif not running then
     stop_ticker(state)
+  end
+
+  if win ~= -1 then
+    M.reveal_end(buf, win)
   end
 end
 

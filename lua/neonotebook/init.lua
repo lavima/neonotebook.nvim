@@ -280,6 +280,14 @@ local function attach_outputs(buf)
       end)
     end,
   })
+  vim.api.nvim_create_autocmd('CursorMoved', {
+    group = group,
+    buffer = buf,
+    callback = function()
+      -- Keep the outputs of the last cell in view when at the end of the buffer.
+      outputs.reveal_end(buf, vim.api.nvim_get_current_win())
+    end,
+  })
   vim.api.nvim_create_autocmd('BufWinEnter', {
     group = group,
     buffer = buf,
