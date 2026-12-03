@@ -413,13 +413,33 @@ end
 -- that line) stay out of sight; only <C-e> reveals them. So whenever the end of
 -- the buffer is in view, scroll the window down like <C-e> until those lines
 -- fit, as far as the cursor (and 'scrolloff') allows.
-M.reveal_end = function(buf, win)
+--
+-- image.nvim adds the padding of an image only once it has drawn it, and it
+-- does not draw an image that lies below the window, which the image of the
+-- last cell always does at first. So while that image has no padding, one row
+-- is reserved for it to bring its top into view; then it is drawn (adding its
+-- padding) and the window revealed again.
+local function unpadded_image(buf, last)
+  local state = buffers[buf]
+  for _, img in ipairs(state and state.images or {}) do
+    if img.geometry and img.geometry.y == last + 1 then
+      local ns_images = img.global_state and img.global_state.extmarks_namespace
+      local ok, pos = pcall(vim.api.nvim_buf_get_extmark_by_id, buf, ns_images or -1, img.internal_id or -1, {})
+      if not (ok and pos[1]) then
+        return img
+      end
+    end
+  end
+end
+
+M.reveal_end = function(buf, win, retried)
   win = win or vim.fn.bufwinid(buf)
   if win == -1 or not vim.api.nvim_win_is_valid(win) or vim.api.nvim_win_get_buf(win) ~= buf then
     return
   end
   local last = vim.api.nvim_buf_line_count(buf) - 1
-  local below = 0
+  local image = unpadded_image(buf, last)
+  local below = image and 1 or 0
   local marks = vim.api.nvim_buf_get_extmarks(buf, -1, { last, 0 }, { last, -1 }, { details = true })
   for _, mark in ipairs(marks) do
     local details = mark[4]
@@ -430,7 +450,7 @@ M.reveal_end = function(buf, win)
   if below == 0 then
     return
   end
-  vim.api.nvim_win_call(win, function()
+  local in_view = vim.api.nvim_win_call(win, function()
     -- Right after a motion the window has not scrolled yet: line('w0') makes
     -- Neovim bring topline up to date first.
     vim.fn.line('w0')
@@ -440,7 +460,7 @@ M.reveal_end = function(buf, win)
       return vim.api.nvim_win_text_height(win, { start_row = row - 1, end_row = last }).all
     end
     if text_height(view.topline) + view.topfill > height then
-      return -- The end of the buffer is not in view.
+      return false -- The end of the buffer is not in view.
     end
     local scrolloff = vim.wo[win].scrolloff
     local max_top = math.max(view.topline, view.lnum - math.min(scrolloff, math.floor((height - 1) / 2)))
@@ -451,7 +471,18 @@ M.reveal_end = function(buf, win)
     if top ~= view.topline or view.topfill ~= 0 then
       vim.fn.winrestview({ topline = top, topfill = 0 })
     end
+    return true
   end)
+  if in_view and image and not retried then
+    vim.schedule(function()
+      if vim.api.nvim_buf_is_valid(buf) and vim.api.nvim_win_is_valid(win) then
+        pcall(image.render, image)
+        if not unpadded_image(buf, vim.api.nvim_buf_line_count(buf) - 1) then
+          M.reveal_end(buf, win, true)
+        end
+      end
+    end)
+  end
 end
 
 -- entries: list of { cell = <notebook cell>, last_row = <0-based row>,
