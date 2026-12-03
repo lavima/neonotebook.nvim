@@ -476,6 +476,9 @@ M.reveal_end = function(buf, win, retried)
   if in_view and image and not retried then
     vim.schedule(function()
       if vim.api.nvim_buf_is_valid(buf) and vim.api.nvim_win_is_valid(win) then
+        -- image.nvim decides whether the image is in view from the window's
+        -- botline, which only a redraw brings up to date after the scroll above.
+        vim.cmd('redraw')
         pcall(image.render, image)
         if not unpadded_image(buf, vim.api.nvim_buf_line_count(buf) - 1) then
           M.reveal_end(buf, win, true)
