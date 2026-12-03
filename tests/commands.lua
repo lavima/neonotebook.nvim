@@ -80,7 +80,7 @@ local output_ns = require('neonotebook.outputs').namespace
 local function output_rows()
   local rows = {}
   for _, m in ipairs(vim.api.nvim_buf_get_extmarks(0, output_ns, 0, -1, { details = true })) do
-    local first = m[4].virt_lines[1]
+    local first = m[4].virt_lines[2] -- [1] is the header
     rows[#rows + 1] = { m[2], first[2][1] }
   end
   return rows
@@ -158,7 +158,7 @@ check(vim.deep_equal(cursor(), { 5, 3 }), 'cursor follows moved cell: ' .. vim.i
 wait_render()
 local marks = vim.api.nvim_buf_get_extmarks(0, output_ns, 0, -1, { details = true })
 local function mark_text(m)
-  return m[4].virt_lines[1][2][1]
+  return m[4].virt_lines[2][2][1]
 end
 check(#marks == 2 and marks[1][2] == 4 and mark_text(marks[1]) == 'two'
   and marks[2][2] == 7 and mark_text(marks[2]) == 'one', 'outputs follow move: ' .. vim.inspect(marks))
@@ -230,9 +230,20 @@ write(run_path, json.encode({
 }) .. '\n')
 open(run_path)
 
-local status_ns = vim.api.nvim_get_namespaces().neonotebook_status
+-- Header lines of the outputs, by 0-based row of the cell's last line.
+local function headers()
+  local result = {}
+  for _, m in ipairs(vim.api.nvim_buf_get_extmarks(0, output_ns, 0, -1, { details = true })) do
+    local texts = {}
+    for _, chunk in ipairs(m[4].virt_lines[1]) do
+      texts[#texts + 1] = chunk[1]
+    end
+    result[#result + 1] = table.concat(texts)
+  end
+  return result
+end
 local function busy()
-  return #vim.api.nvim_buf_get_extmarks(0, status_ns, 0, -1, {}) > 0
+  return kernel.busy(vim.api.nvim_get_current_buf())
 end
 local function wait_idle(ms)
   return vim.wait(ms or 30000, function() return not busy() end, 50)
@@ -244,7 +255,10 @@ end
 
 goto_line('# text')
 nn.run_all()
-check(busy(), 'cells are marked as queued/running')
+check(busy(), 'cells are queued')
+wait_render()
+check(headers()[1]:find('Queued', 1, true), 'cells are marked as queued: ' .. vim.inspect(headers()))
+
 check(wait_idle(60000), 'run all finished; messages: ' .. vim.inspect(messages))
 local c = saved_cells()
 check(c[1].execution_count == 1 and #c[1].outputs == 0, 'stale output cleared on run: ' .. vim.inspect(c[1]))
@@ -257,7 +271,24 @@ check(c[4].outputs[1] and c[4].outputs[1].output_type == 'error' and c[4].output
   'error output: ' .. vim.inspect(c[4].outputs))
 check(c[5].execution_count == vim.NIL and #c[5].outputs == 0, 'cells after an error are not run')
 wait_render()
-check(#output_rows() == 2, 'outputs rendered for b and c: ' .. vim.inspect(output_rows()))
+local h = headers()
+check(#h == 3 and h[1]:match('^── ✓ %[1%] · %d+%.%ds · %d%d:%d%d:%d%d$')
+  and h[2]:match('^╭─ ✓ %[2%] ') and h[3]:match('^╭─ ✗ %[3%] '),
+  'headers after run all (a: no output, b: ok, c: error): ' .. vim.inspect(h))
+
+-- Output window.
+goto_line('x + 1')
+local view_buf, view_win = nn.open_output()
+check(view_buf and vim.api.nvim_get_current_win() == view_win, 'output window opened')
+check(vim.deep_equal(vim.api.nvim_buf_get_lines(view_buf, 0, -1, false), { '0', '1', '2', '21' }),
+  'output window content: ' .. vim.inspect(view_buf and vim.api.nvim_buf_get_lines(view_buf, 0, -1, false)))
+check(vim.api.nvim_win_get_config(view_win).relative == 'editor', 'output window is a float')
+vim.api.nvim_feedkeys('q', 'x', false)
+check(not vim.api.nvim_win_is_valid(view_win) and not vim.api.nvim_buf_is_valid(view_buf), 'q closes the window')
+view_buf = nn.open_output('split')
+check(vim.api.nvim_win_get_config(0).relative == '' and vim.api.nvim_get_current_buf() == view_buf,
+  'output window as a split')
+vim.cmd.close()
 
 -- Run above / run cell and below / run single new cell.
 goto_line('raise ValueError("boom")')
@@ -287,6 +318,20 @@ check(c[6].source[1] == 'print("edited", x)' and c[6].outputs[1].text[1] == 'edi
 vim.api.nvim_set_current_line('import time; time.sleep(60)')
 nn.run_cell()
 vim.wait(1000, function() return false end)
+local function running_header()
+  for _, hd in ipairs(headers()) do
+    if hd:find('Running', 1, true) then
+      return hd
+    end
+  end
+end
+local before = running_header()
+local mark_ids = vim.tbl_map(function(m) return m[1] end, vim.api.nvim_buf_get_extmarks(0, output_ns, 0, -1, {}))
+vim.wait(300, function() return false end)
+local after = running_header()
+check(before and after and before ~= after, 'running header with a timer: ' .. tostring(before) .. ' / ' .. tostring(after))
+check(vim.deep_equal(mark_ids, vim.tbl_map(function(m) return m[1] end,
+  vim.api.nvim_buf_get_extmarks(0, output_ns, 0, -1, {}))), 'the timer updates the header in place')
 local t0 = vim.uv.now()
 nn.interrupt_kernel()
 check(wait_idle(10000) and vim.uv.now() - t0 < 10000, 'interrupt stops the cell')
@@ -301,6 +346,40 @@ wait_idle()
 c = saved_cells()
 check(c[6].outputs[1] and c[6].outputs[1].ename == 'NameError', 'restart clears state: ' .. vim.inspect(c[6].outputs))
 
+-- Images: shown in the output window, saved with :NeonotebookSaveImage.
+local png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='
+vim.api.nvim_set_current_line(string.format(
+  'from IPython.display import Image, display; import base64; print("before"); '
+  .. 'display(Image(data=base64.b64decode("%s"))); print("after")', png))
+nn.run_cell()
+wait_idle()
+view_buf = nn.open_output()
+check(vim.deep_equal(vim.api.nvim_buf_get_lines(view_buf, 0, -1, false),
+  { 'before', '[image/png]  s: save  o: open', 'after' }),
+  'output window with image: ' .. vim.inspect(vim.api.nvim_buf_get_lines(view_buf, 0, -1, false)))
+vim.cmd.close()
+local image_file = tmpdir .. '/saved.png'
+vim.cmd('NeonotebookSaveImage ' .. vim.fn.fnameescape(image_file))
+check(vim.uv.fs_stat(image_file) and read(image_file) == vim.base64.decode(png), 'image saved')
+local input_default
+vim.ui.input = function(opts, on_confirm)
+  input_default = opts.default
+  on_confirm(tmpdir .. '/asked.png')
+end
+nn.save_image()
+check(input_default and input_default:match('run%-.*%.png$') and vim.uv.fs_stat(tmpdir .. '/asked.png'),
+  'save image asks for a path: ' .. tostring(input_default))
+
+-- Timing in metadata.
+nn.setup({ kernel = { python = python }, record_timing = true })
+nn.run_cell()
+wait_idle()
+c = saved_cells()
+local execution = c[6].metadata.execution
+check(execution and execution['iopub.execute_input']:match('^%d+%-%d+%-%d+T%d+:%d+:%d+%.%d+Z$')
+  and execution['shell.execute_reply'], 'timing recorded: ' .. vim.inspect(c[6].metadata))
+nn.setup({ kernel = { python = python }, record_timing = false })
+
 nn.clear_all_outputs()
 c = saved_cells()
 local any = false
@@ -308,6 +387,9 @@ for _, cell in ipairs(c) do
   any = any or (cell.outputs and #cell.outputs > 0)
 end
 check(not any, 'clear all outputs')
+check(c[6].metadata.execution == nil, 'clearing outputs drops the timing')
+wait_render()
+check(#headers() == 0, 'no headers after clearing: ' .. vim.inspect(headers()))
 
 nn.stop_kernel()
 check(not kernel.is_running(vim.api.nvim_get_current_buf()), 'kernel stopped')

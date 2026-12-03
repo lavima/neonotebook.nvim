@@ -141,6 +141,12 @@ M.is_running = function(buf)
   return kernels[buf] ~= nil
 end
 
+-- Whether the kernel of the buffer is running or has cells queued.
+M.busy = function(buf)
+  local k = kernels[buf]
+  return k ~= nil and (k.current ~= nil or #k.queue > 0)
+end
+
 -- Queue code for execution. opts: kernel_name, cwd (used when the kernel has
 -- to be started) and the request callbacks. Returns false if no kernel.
 M.execute = function(buf, code, opts)

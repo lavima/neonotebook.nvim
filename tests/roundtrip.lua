@@ -133,8 +133,8 @@ local function output_marks()
   return result
 end
 check(vim.deep_equal(output_marks(), {
-  { row = 6, lines = { '│ one' } },
-  { row = 10, lines = { '│ two' } },
+  { row = 6, lines = { '╭─ [1]', '│ one' } },
+  { row = 10, lines = { '╭─ [2]', '│ two' } },
 }), 'outputs after opening: ' .. vim.inspect(output_marks()))
 check(vim.deep_equal(vim.api.nvim_buf_get_lines(0, 0, -1, false), expected_lines), 'outputs must not change the text')
 vim.cmd('silent! undo')
@@ -178,8 +178,8 @@ vim.api.nvim_buf_set_lines(0, 0, 0, false, { '# %%', 'import os', '' })
 vim.wait(500, function() return false end)
 local marks = output_marks()
 local last = vim.api.nvim_buf_line_count(0) - 1
-check(#marks == 2 and marks[1].row == 9 and marks[1].lines[1] == '│ one'
-  and marks[2].row == last and marks[2].lines[1] == '│ two',
+check(#marks == 2 and marks[1].row == 9 and marks[1].lines[2] == '│ one'
+  and marks[2].row == last and marks[2].lines[2] == '│ two',
   'outputs after edits: ' .. vim.inspect(marks) .. '\n' .. table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), '\n'))
 
 vim.cmd.write()

@@ -3,11 +3,17 @@ local convert = require('neonotebook.convert')
 local outputs = require('neonotebook.outputs')
 local cells = require('neonotebook.cells')
 local kernel = require('neonotebook.kernel')
+local view = require('neonotebook.view')
 
 local M = {}
 
 local ns = vim.api.nvim_create_namespace('neonotebook')
-local status_ns = vim.api.nvim_create_namespace('neonotebook_status')
+
+M.config = {
+  -- Store when each cell ran in its metadata ("execution" timestamps, as
+  -- JupyterLab's recordTiming does), so the duration shows after reopening.
+  record_timing = false,
+}
 
 -- Per-buffer state: { nb = <decoded notebook>, marks = { [extmark_id] = cell } }
 -- A nil entry means the buffer is not a notebook we manage.
@@ -22,6 +28,57 @@ local function live(cell)
     cell = successor[cell]
   end
   return cell
+end
+
+-- Run status of cells run in this session, shown in the output header:
+-- run_info[cell] = { status, started, duration, finished } (see outputs.lua).
+local run_info = setmetatable({}, { __mode = 'k' })
+
+-- Timing stored in a cell's metadata.execution (JupyterLab's recordTiming),
+-- as run info. Cached per metadata table.
+local timing_cache = setmetatable({}, { __mode = 'k' })
+
+local utc_offset = os.time() - os.time(os.date('!*t'))
+
+-- Seconds since the epoch for an ISO 8601 UTC time ("2024-01-31T12:00:00.123Z").
+local function parse_time(value)
+  if type(value) ~= 'string' then
+    return nil
+  end
+  local y, mo, d, h, mi, sec = value:match('^(%d+)-(%d+)-(%d+)T(%d+):(%d+):([%d.]+)')
+  if not y then
+    return nil
+  end
+  local whole = os.time({ year = y, month = mo, day = d, hour = h, min = mi, sec = 0, isdst = false })
+  return whole + utc_offset + tonumber(sec)
+end
+
+local function format_time(t)
+  local ms = math.floor((t % 1) * 1000)
+  return os.date('!%Y-%m-%dT%H:%M:%S', math.floor(t)) .. string.format('.%03dZ', ms)
+end
+
+local function metadata_timing(cell)
+  local metadata = cell.metadata
+  if type(metadata) ~= 'table' or type(metadata.execution) ~= 'table' then
+    return nil
+  end
+  local cached = timing_cache[metadata]
+  if cached == nil then
+    local execution = metadata.execution
+    local started = parse_time(execution['iopub.execute_input'])
+    local finished = parse_time(execution['shell.execute_reply'])
+    cached = false
+    if started and finished and finished >= started then
+      cached = { duration = finished - started, finished = math.floor(finished) }
+    end
+    timing_cache[metadata] = cached
+  end
+  return cached or nil
+end
+
+local function cell_info(cell)
+  return run_info[cell] or metadata_timing(cell)
 end
 
 local function notify(msg, level)
@@ -200,12 +257,15 @@ local function render_outputs(buf, force)
   local entries = {}
   for i, p in ipairs(parsed) do
     local cell = matches[i]
-    if cell and p.cell_type == 'code' and cell.cell_type == 'code'
-      and type(cell.outputs) == 'table' and #cell.outputs > 0 then
-      entries[#entries + 1] = { cell = cell, last_row = p.last_row }
+    if cell and p.cell_type == 'code' and cell.cell_type == 'code' then
+      local info = cell_info(cell)
+      if outputs.has_display(cell, info) then
+        entries[#entries + 1] = { cell = cell, last_row = p.last_row, info = info }
+      end
     end
   end
   outputs.render(buf, entries, force)
+  view.refresh(buf)
 end
 
 local function attach_outputs(buf)
@@ -291,6 +351,7 @@ local function write_notebook(buf, path)
     if own_file then
       for _, pair in ipairs(copies) do
         successor[pair[1]] = pair[2]
+        run_info[pair[2]] = run_info[pair[2]] or run_info[pair[1]]
       end
       -- The saved notebook is the new baseline: re-anchor the marks to its cells.
       local parsed = convert.lines_to_cells(vim.api.nvim_buf_get_lines(buf, 0, -1, false))
@@ -385,32 +446,21 @@ local function cell_for(buf, p, match)
   return cell
 end
 
-local function set_status(buf, mark, text)
-  local pos = vim.api.nvim_buf_get_extmark_by_id(buf, status_ns, mark, {})
-  if pos[1] then
-    pcall(vim.api.nvim_buf_set_extmark, buf, status_ns, pos[1], 0, {
-      id = mark,
-      virt_text = { { text, 'NeonotebookStatus' } },
-      virt_text_pos = 'eol',
-      invalidate = true,
-    })
-  end
-end
-
 local function queue_cell(buf, cell, p)
   local nb = state[buf].nb
-  local mark = vim.api.nvim_buf_set_extmark(buf, status_ns, p.row, 0, {
-    virt_text = { { '[*] queued', 'NeonotebookStatus' } },
-    virt_text_pos = 'eol',
-    invalidate = true,
-  })
+  local previous = run_info[cell]
+  local started_at, started
+  run_info[cell] = { status = 'queued' }
+  request_render(buf)
   local clear_on_output = false
-  local function update(fn)
+  local function update(fn, modifies)
     if not vim.api.nvim_buf_is_valid(buf) or not state[buf] then
       return
     end
     fn(live(cell))
-    vim.bo[buf].modified = true
+    if modifies ~= false then
+      vim.bo[buf].modified = true
+    end
     request_render(buf)
   end
   local path = vim.api.nvim_buf_get_name(buf)
@@ -418,10 +468,13 @@ local function queue_cell(buf, cell, p)
     kernel_name = nb.metadata and nb.metadata.kernelspec and nb.metadata.kernelspec.name or 'python3',
     cwd = path ~= '' and vim.fn.fnamemodify(path, ':p:h') or nil,
     on_start = function()
-      set_status(buf, mark, '[*] running')
+      started = vim.uv.hrtime()
+      local sec, usec = vim.uv.gettimeofday()
+      started_at = sec + usec / 1e6
       update(function(c)
         c.outputs = {}
         c.execution_count = vim.NIL
+        run_info[c] = { status = 'running', started = started }
       end)
     end,
     on_output = function(output)
@@ -441,19 +494,37 @@ local function queue_cell(buf, cell, p)
         end)
       end
     end,
-    on_done = function(_, count)
-      if vim.api.nvim_buf_is_valid(buf) then
-        pcall(vim.api.nvim_buf_del_extmark, buf, status_ns, mark)
-      end
-      if count then
+    on_done = function(status, count)
+      if not started then
+        -- Never ran (the queue was aborted): back to how it was.
         update(function(c)
-          c.execution_count = count
-        end)
+          run_info[c] = previous
+        end, false)
+        return
       end
+      local duration = (vim.uv.hrtime() - started) / 1e9
+      update(function(c)
+        if count then
+          c.execution_count = count
+        end
+        run_info[c] = { status = status, duration = duration, finished = os.time() }
+        if M.config.record_timing and status ~= 'dead' then
+          local start_time = started_at
+          local execution = type(c.metadata) == 'table' and type(c.metadata.execution) == 'table'
+            and c.metadata.execution or {}
+          execution = vim.tbl_extend('force', {}, execution, {
+            ['iopub.execute_input'] = format_time(start_time),
+            ['shell.execute_reply'] = format_time(start_time + duration),
+          })
+          c.metadata = vim.tbl_extend('force', {}, type(c.metadata) == 'table' and c.metadata or {},
+            { execution = execution })
+        end
+      end, count ~= nil or M.config.record_timing)
     end,
   })
   if not ok then
-    pcall(vim.api.nvim_buf_del_extmark, buf, status_ns, mark)
+    run_info[cell] = previous
+    request_render(buf)
   end
   return ok
 end
@@ -523,6 +594,56 @@ M.stop_kernel = function()
   end
 end
 
+-- The notebook cell under the cursor (nil if it is not a code cell that is
+-- part of the notebook yet).
+local function current_cell()
+  local buf = notebook_buffer()
+  if not buf then
+    return nil
+  end
+  local parsed = cells.parse(buf)
+  local current = cells.index_at(parsed, vim.api.nvim_win_get_cursor(0)[1] - 1)
+  local cell = current and match_cells(buf, parsed)[current]
+  if not cell or cell.cell_type ~= 'code' or parsed[current].cell_type ~= 'code' then
+    notify('no output for this cell')
+    return nil
+  end
+  return buf, cell
+end
+
+-- Open the current cell's output in a window of its own. how: 'float',
+-- 'split', 'vsplit' or 'tab' (default: the view.win option).
+M.open_output = function(how)
+  local buf, cell = current_cell()
+  if not buf then
+    return
+  end
+  local info = run_info[cell]
+  local active = info and (info.status == 'running' or info.status == 'queued')
+  if #(cell.outputs or {}) == 0 and not active then
+    notify('no output for this cell')
+    return
+  end
+  return view.open(buf, cell, live, how ~= '' and how or nil)
+end
+
+-- Save an image of the current cell's output. path and index are optional:
+-- without them, the user is asked.
+M.save_image = function(path, index)
+  local buf, cell = current_cell()
+  if buf then
+    view.save_image(buf, cell, index, path)
+  end
+end
+
+-- Open an image of the current cell's output in the system image viewer.
+M.open_image = function(index)
+  local _, cell = current_cell()
+  if cell then
+    view.open_image(cell, index)
+  end
+end
+
 local function clear_outputs(all)
   local buf = notebook_buffer()
   if not buf then
@@ -537,6 +658,18 @@ local function clear_outputs(all)
       if #(cell.outputs or {}) > 0 or cell.execution_count ~= vim.NIL then
         cell.outputs = {}
         cell.execution_count = vim.NIL
+        vim.bo[buf].modified = true
+      end
+      local info = run_info[cell]
+      if not info or (info.status ~= 'running' and info.status ~= 'queued') then
+        run_info[cell] = nil
+      end
+      if type(cell.metadata) == 'table' and cell.metadata.execution ~= nil then
+        cell.metadata = vim.tbl_extend('force', {}, cell.metadata)
+        cell.metadata.execution = nil
+        if next(cell.metadata) == nil then
+          cell.metadata = vim.empty_dict()
+        end
         vim.bo[buf].modified = true
       end
     end
@@ -584,16 +717,30 @@ local commands = {
   NeonotebookStopKernel = { M.stop_kernel, 'Shut the kernel down' },
   NeonotebookClearOutput = { M.clear_output, 'Clear the output of the current cell' },
   NeonotebookClearAllOutputs = { M.clear_all_outputs, 'Clear the outputs of all cells' },
+  NeonotebookOpenImage = { function() M.open_image() end, 'Open an image of the current cell in the system viewer' },
 }
 
 M.setup = function(opts)
   opts = opts or {}
   outputs.setup(opts.outputs)
+  view.setup(opts.output_window)
   kernel.config = vim.tbl_extend('force', kernel.config, opts.kernel or {})
-  vim.api.nvim_set_hl(0, 'NeonotebookStatus', { link = 'DiagnosticInfo', default = true })
+  if opts.record_timing ~= nil then
+    M.config.record_timing = opts.record_timing
+  end
   for name, command in pairs(commands) do
     vim.api.nvim_create_user_command(name, command[1], { desc = command[2] })
   end
+  vim.api.nvim_create_user_command('NeonotebookOpenOutput', function(cmd)
+    M.open_output(cmd.args)
+  end, {
+    nargs = '?',
+    complete = function() return { 'float', 'split', 'vsplit', 'tab' } end,
+    desc = 'Open the output of the current cell in a window',
+  })
+  vim.api.nvim_create_user_command('NeonotebookSaveImage', function(cmd)
+    M.save_image(cmd.args ~= '' and cmd.args or nil)
+  end, { nargs = '?', complete = 'file', desc = 'Save an image of the current cell\'s output' })
   math.randomseed(vim.uv.hrtime())
 
   local group = vim.api.nvim_create_augroup('neonotebook', { clear = true })
@@ -623,6 +770,7 @@ M.setup = function(opts)
     callback = function(ev)
       if state[ev.buf] then
         outputs.detach(ev.buf)
+        view.close_all(ev.buf)
       end
       kernel.stop(ev.buf)
       state[ev.buf] = nil

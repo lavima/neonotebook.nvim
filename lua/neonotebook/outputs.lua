@@ -10,6 +10,11 @@
 -- an image with its own virt_lines extmark on that same row, so the text mark
 -- must always be created first; that is why images are recreated whenever the
 -- text marks are.
+--
+-- Above the outputs of a code cell a header line shows its run status (queued,
+-- running with a timer, finished with execution count and duration), like the
+-- status bar below cells in VS Code. While a cell runs only that header is
+-- updated, in place, so images do not flicker.
 
 local M = {}
 
@@ -21,12 +26,19 @@ M.config = {
   max_lines = 30,
   -- Show images with image.nvim when it is available.
   images = true,
+  -- Show a status header (run state, execution count, duration) above the
+  -- outputs of each code cell that has run.
+  header = true,
 }
 
 local image_mimes = { 'image/png', 'image/jpeg', 'image/gif' }
+-- Image types that can be saved (SVG is not displayed, but can be saved).
+local save_mimes = { 'image/png', 'image/jpeg', 'image/gif', 'image/svg+xml' }
+local extensions = { ['image/png'] = 'png', ['image/jpeg'] = 'jpg', ['image/gif'] = 'gif', ['image/svg+xml'] = 'svg' }
 local text_mimes = { 'text/plain' }
 
--- Per-buffer state: { signature = string, images = { Image }, timer = uv_timer }
+-- Per-buffer state: { signature = string, images = { Image }, timer = uv_timer,
+--   marks = { { id, row, body, info } }, ticker = uv_timer }
 local buffers = {}
 
 -- Rendered items per output cell. Weak keys: entries vanish with their cells.
@@ -112,6 +124,92 @@ local function image_path(data, mime)
   return path
 end
 
+-- The outputs of a cell as a list of blocks, in order:
+--   { kind = 'text', text = string, hl = group }
+--   { kind = 'image', path = cache file, mime = string, alt = text/plain data,
+--     output = index of the output in cell.outputs }
+--   { kind = 'info', text = string }
+M.blocks = function(cell)
+  local blocks = {}
+  for index, output in ipairs(cell.outputs or {}) do
+    local kind = output.output_type
+    if kind == 'stream' then
+      blocks[#blocks + 1] = {
+        kind = 'text',
+        text = joined(output.text),
+        hl = output.name == 'stderr' and 'NeonotebookOutputError' or 'NeonotebookOutput',
+      }
+    elseif kind == 'error' then
+      local traceback = output.traceback
+      local text
+      if type(traceback) == 'table' and #traceback > 0 then
+        text = table.concat(traceback, '\n')
+      else
+        text = joined(output.ename) .. ': ' .. joined(output.evalue)
+      end
+      blocks[#blocks + 1] = { kind = 'text', text = text, hl = 'NeonotebookOutputError' }
+    elseif kind == 'execute_result' or kind == 'display_data' then
+      local data = type(output.data) == 'table' and output.data or {}
+      local shown = false
+      for _, mime in ipairs(image_mimes) do
+        if data[mime] ~= nil then
+          local path = image_path(data[mime], mime)
+          if path then
+            blocks[#blocks + 1] = { kind = 'image', path = path, mime = mime, alt = data['text/plain'], output = index }
+            shown = true
+            break
+          end
+        end
+      end
+      for _, mime in ipairs(text_mimes) do
+        if not shown and data[mime] ~= nil then
+          blocks[#blocks + 1] = { kind = 'text', text = joined(data[mime]), hl = 'NeonotebookOutput' }
+          shown = true
+        end
+      end
+      if not shown then
+        local mimes = vim.tbl_keys(data)
+        table.sort(mimes)
+        if #mimes > 0 then
+          blocks[#blocks + 1] = { kind = 'info', text = '[' .. table.concat(mimes, ', ') .. ' output]' }
+        end
+      end
+    end
+  end
+  return blocks
+end
+
+M.text_lines = text_lines
+
+-- The images of a cell that can be saved: list of { mime, ext, alt, output,
+-- bytes() }, output being the index of the output in cell.outputs.
+M.images = function(cell)
+  local list = {}
+  for index, output in ipairs(cell.outputs or {}) do
+    local data = type(output.data) == 'table' and output.data or nil
+    for _, mime in ipairs(data and save_mimes or {}) do
+      local value = data[mime]
+      if value ~= nil then
+        list[#list + 1] = {
+          mime = mime,
+          ext = extensions[mime],
+          output = index,
+          alt = data['text/plain'] and joined(data['text/plain']) or nil,
+          bytes = function()
+            if mime == 'image/svg+xml' then
+              return joined(value)
+            end
+            local ok, bytes = pcall(vim.base64.decode, (joined(value):gsub('%s', '')))
+            return ok and bytes or nil
+          end,
+        }
+        break
+      end
+    end
+  end
+  return list
+end
+
 -- Turn a cell's outputs into { lines = { {text, hl} }, images = { path } }.
 local function cell_items(cell)
   local cached = item_cache[cell]
@@ -123,57 +221,92 @@ local function cell_items(cell)
   local limit = M.config.max_lines
   limit = limit and limit > 0 and limit or nil
   local hidden = 0
-  local function add(text, hl)
-    local shown, total = text_lines(text, limit and math.max(limit - #lines, 0))
-    for _, line in ipairs(shown) do
-      lines[#lines + 1] = { line, hl }
-    end
-    hidden = hidden + total - #shown
-  end
-
-  for _, output in ipairs(cell.outputs or {}) do
-    local kind = output.output_type
-    if kind == 'stream' then
-      add(joined(output.text), output.name == 'stderr' and 'NeonotebookOutputError' or 'NeonotebookOutput')
-    elseif kind == 'error' then
-      local traceback = output.traceback
-      if type(traceback) == 'table' and #traceback > 0 then
-        add(table.concat(traceback, '\n'), 'NeonotebookOutputError')
-      else
-        add(joined(output.ename) .. ': ' .. joined(output.evalue), 'NeonotebookOutputError')
+  for _, block in ipairs(M.blocks(cell)) do
+    if block.kind == 'text' then
+      local shown, total = text_lines(block.text, limit and math.max(limit - #lines, 0))
+      for _, line in ipairs(shown) do
+        lines[#lines + 1] = { line, block.hl }
       end
-    elseif kind == 'execute_result' or kind == 'display_data' then
-      local data = type(output.data) == 'table' and output.data or {}
-      local shown = false
-      for _, mime in ipairs(image_mimes) do
-        if data[mime] ~= nil then
-          local path = image_path(data[mime], mime)
-          if path then
-            images[#images + 1] = { path = path, mime = mime, alt = data['text/plain'] }
-            shown = true
-            break
-          end
-        end
-      end
-      for _, mime in ipairs(text_mimes) do
-        if not shown and data[mime] ~= nil then
-          add(joined(data[mime]), 'NeonotebookOutput')
-          shown = true
-        end
-      end
-      if not shown then
-        local mimes = vim.tbl_keys(data)
-        table.sort(mimes)
-        if #mimes > 0 then
-          lines[#lines + 1] = { '[' .. table.concat(mimes, ', ') .. ' output]', 'NeonotebookOutputInfo' }
-        end
-      end
+      hidden = hidden + total - #shown
+    elseif block.kind == 'image' then
+      images[#images + 1] = block
+    else
+      lines[#lines + 1] = { block.text, 'NeonotebookOutputInfo' }
     end
   end
 
   cached = { outputs = cell.outputs, lines = lines, images = images, hidden = hidden }
   item_cache[cell] = cached
   return cached
+end
+
+-- Header ---------------------------------------------------------------------
+
+local spinner = { '⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏' }
+
+M.format_duration = function(seconds)
+  if seconds < 60 then
+    return string.format('%.1fs', seconds)
+  elseif seconds < 3600 then
+    return string.format('%dm %ds', math.floor(seconds / 60), math.floor(seconds % 60))
+  end
+  return string.format('%dh %dm', math.floor(seconds / 3600), math.floor(seconds % 3600 / 60))
+end
+
+local function format_time(t)
+  if os.date('%Y-%m-%d', t) == os.date('%Y-%m-%d') then
+    return os.date('%H:%M:%S', t)
+  end
+  return os.date('%Y-%m-%d %H:%M', t)
+end
+
+-- info: { status = 'queued' | 'running' | 'ok' | 'error' | 'aborted' | 'dead',
+--   started = hrtime (running), duration = seconds, finished = os.time() }
+-- (any field may be missing); count: the execution count or nil.
+local function header_chunks(info, count)
+  info = info or {}
+  local status = info.status
+  local chunks = {}
+  local function add(text, hl)
+    chunks[#chunks + 1] = { text, hl }
+  end
+  if status == 'queued' then
+    add('◷ Queued', 'NeonotebookHeaderQueued')
+    return chunks
+  elseif status == 'running' then
+    local elapsed = (vim.uv.hrtime() - info.started) / 1e9
+    local frame = spinner[math.floor(elapsed * 10) % #spinner + 1]
+    add(frame .. ' Running', 'NeonotebookHeaderRunning')
+    add(' ' .. M.format_duration(elapsed), 'NeonotebookHeaderInfo')
+    return chunks
+  elseif status == 'ok' then
+    add('✓', 'NeonotebookHeaderOk')
+  elseif status == 'error' then
+    add('✗', 'NeonotebookHeaderError')
+  elseif status == 'aborted' then
+    add('✗ Aborted', 'NeonotebookHeaderError')
+  elseif status == 'dead' then
+    add('✗ Kernel died', 'NeonotebookHeaderError')
+  end
+  local details = {}
+  if count then
+    details[#details + 1] = '[' .. count .. ']'
+  end
+  if info.duration then
+    details[#details + 1] = M.format_duration(info.duration)
+  end
+  if info.finished then
+    details[#details + 1] = format_time(info.finished)
+  end
+  if #details > 0 then
+    add((#chunks > 0 and ' ' or '') .. table.concat(details, ' · '), 'NeonotebookHeaderInfo')
+  end
+  return #chunks > 0 and chunks or nil
+end
+
+local function header_key(info, count)
+  info = info or {}
+  return table.concat({ info.status or '', tostring(count), tostring(info.duration), tostring(info.finished) }, '|')
 end
 
 local function image_api()
@@ -191,8 +324,9 @@ local function clear_images(state)
   state.images = {}
 end
 
--- Builds the virtual lines for one cell and returns them with the image to
--- show below them (only one image fits per cell, see the layout note above).
+-- Builds the output lines of one cell (each a list of chunks, without border)
+-- and returns them with the image to show below them (only one image fits per
+-- cell, see the layout note above).
 local function build(cell, api, can_show_image)
   local items = cell_items(cell)
   local lines = vim.list_extend({}, items.lines)
@@ -215,19 +349,67 @@ local function build(cell, api, can_show_image)
     lines[#lines + 1] = { string.format('… %d more line%s', hidden, hidden == 1 and '' or 's'), 'NeonotebookOutputInfo' }
   end
 
-  local virt = {}
+  local body = {}
   for i, line in ipairs(lines) do
-    virt[i] = { { '│ ', 'NeonotebookOutputBorder' }, line }
+    body[i] = { line }
   end
   if image then
     -- An empty bordered line between text and image keeps them apart.
-    virt[#virt + 1] = { { '│', 'NeonotebookOutputBorder' } }
+    body[#body + 1] = {}
   end
-  return virt, image
+  return body, image
 end
 
--- entries: list of { cell = <notebook cell>, last_row = <0-based row> } for
--- the code cells in the buffer, in buffer order.
+-- The virtual lines for a cell: its header (if any) above the bordered body.
+local function compose(body, info, count)
+  local virt = {}
+  local header = M.config.header and header_chunks(info, count) or nil
+  if header then
+    local line = { { #body > 0 and '╭─ ' or '── ', 'NeonotebookOutputBorder' } }
+    virt[1] = vim.list_extend(line, header)
+  end
+  for _, chunks in ipairs(body) do
+    local line = { { #chunks > 0 and '│ ' or '│', 'NeonotebookOutputBorder' } }
+    virt[#virt + 1] = vim.list_extend(line, chunks)
+  end
+  return virt
+end
+
+local function stop_ticker(state)
+  if state.ticker then
+    state.ticker:stop()
+    state.ticker:close()
+    state.ticker = nil
+  end
+end
+
+-- Redraw the headers of running cells (the timer) without touching the rest.
+local function tick(buf)
+  local state = buffers[buf]
+  if not state or not vim.api.nvim_buf_is_valid(buf) then
+    return
+  end
+  local running = false
+  for _, mark in ipairs(state.marks or {}) do
+    if mark.info and mark.info.status == 'running' then
+      running = true
+      local pos = vim.api.nvim_buf_get_extmark_by_id(buf, ns, mark.id, {})
+      if pos[1] then
+        pcall(vim.api.nvim_buf_set_extmark, buf, ns, pos[1], 0, {
+          id = mark.id,
+          virt_lines = compose(mark.body, mark.info, mark.count),
+        })
+      end
+    end
+  end
+  if not running then
+    stop_ticker(state)
+  end
+end
+
+-- entries: list of { cell = <notebook cell>, last_row = <0-based row>,
+-- info = <run info, see header_chunks> } for the code cells in the buffer, in
+-- buffer order.
 M.render = function(buf, entries, force)
   if not vim.api.nvim_buf_is_valid(buf) then
     return
@@ -242,6 +424,7 @@ M.render = function(buf, entries, force)
   for _, entry in ipairs(entries) do
     -- Outputs are replaced, never mutated, when a cell runs.
     parts[#parts + 1] = tostring(entry.cell) .. ':' .. tostring(entry.cell.outputs) .. '@' .. entry.last_row
+      .. '#' .. header_key(entry.info, M.count(entry.cell))
   end
   local signature = table.concat(parts, ',')
   if not force and signature == state.signature then
@@ -251,16 +434,23 @@ M.render = function(buf, entries, force)
 
   vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
   clear_images(state)
+  state.marks = {}
   if not enabled then
+    stop_ticker(state)
     return
   end
 
   local api = image_api()
   local pending = {}
+  local running = false
   for _, entry in ipairs(entries) do
-    local virt, image = build(entry.cell, api, win ~= -1)
+    local body, image = build(entry.cell, api, win ~= -1)
+    local count = M.count(entry.cell)
+    local virt = compose(body, entry.info, count)
     if #virt > 0 then
-      vim.api.nvim_buf_set_extmark(buf, ns, entry.last_row, 0, { virt_lines = virt })
+      local id = vim.api.nvim_buf_set_extmark(buf, ns, entry.last_row, 0, { virt_lines = virt })
+      state.marks[#state.marks + 1] = { id = id, body = body, info = entry.info, count = count }
+      running = running or (entry.info and entry.info.status == 'running') or false
     end
     if image then
       pending[#pending + 1] = { path = image.path, row = entry.last_row + 1 }
@@ -283,7 +473,32 @@ M.render = function(buf, entries, force)
       warn_once('could not show image (is image.nvim set up?): ' .. tostring(img))
     end
   end
+
+  if running and M.config.header and not state.ticker then
+    state.ticker = vim.uv.new_timer()
+    state.ticker:start(100, 100, vim.schedule_wrap(function()
+      tick(buf)
+    end))
+  elseif not running then
+    stop_ticker(state)
+  end
 end
+
+-- The execution count of a cell, or nil.
+M.count = function(cell)
+  local count = cell.execution_count
+  return type(count) == 'number' and count or nil
+end
+
+-- Whether a cell gets an entry (outputs or a header) in render().
+M.has_display = function(cell, info)
+  if type(cell.outputs) == 'table' and #cell.outputs > 0 then
+    return true
+  end
+  return M.config.header and header_chunks(info, M.count(cell)) ~= nil
+end
+
+M.image_api = image_api
 
 -- Calls fn after the buffer has stopped changing for a moment.
 M.schedule = function(buf, fn)
@@ -307,6 +522,7 @@ M.detach = function(buf)
     state.timer:stop()
     state.timer:close()
   end
+  stop_ticker(state)
   clear_images(state)
   if vim.api.nvim_buf_is_valid(buf) then
     vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
@@ -321,6 +537,11 @@ M.setup = function(opts)
     NeonotebookOutputError = 'DiagnosticError',
     NeonotebookOutputBorder = 'Comment',
     NeonotebookOutputInfo = 'Comment',
+    NeonotebookHeaderQueued = 'Comment',
+    NeonotebookHeaderRunning = 'DiagnosticInfo',
+    NeonotebookHeaderOk = 'DiagnosticOk',
+    NeonotebookHeaderError = 'DiagnosticError',
+    NeonotebookHeaderInfo = 'Comment',
   }
   for group, link in pairs(links) do
     vim.api.nvim_set_hl(0, group, { link = link, default = true })
