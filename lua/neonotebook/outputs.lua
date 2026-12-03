@@ -456,8 +456,13 @@ M.reveal_end = function(buf, win, retried)
     vim.fn.line('w0')
     local view = vim.fn.winsaveview()
     local height = vim.api.nvim_win_get_height(win)
+    -- Screen rows from line row to the end of the buffer, without the virtual
+    -- lines above row (the outputs of the cell before it): those count only
+    -- as far as topfill shows them. Leaving out start_vcol would count them
+    -- all, which made the end of the buffer seem out of view after G or j
+    -- whenever the top line of the window followed a cell with outputs.
     local function text_height(row)
-      return vim.api.nvim_win_text_height(win, { start_row = row - 1, end_row = last }).all
+      return vim.api.nvim_win_text_height(win, { start_row = row - 1, end_row = last, start_vcol = 0 }).all
     end
     if text_height(view.topline) + view.topfill > height then
       return false -- The end of the buffer is not in view.
